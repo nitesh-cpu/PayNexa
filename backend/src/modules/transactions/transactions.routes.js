@@ -74,7 +74,7 @@ router.get(
 router.get(
   '/transactions/export.csv',
   requireSessionOrApiKey,
-  requireMerchantScope(),
+  requireMerchantScope(['owner', 'finance_ops']),
   async (req, res, next) => {
     try {
       const { rows } = await pool.query(

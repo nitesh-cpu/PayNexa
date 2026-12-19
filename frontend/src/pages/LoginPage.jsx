@@ -26,7 +26,20 @@ export function LoginPage({ onAuthenticated }) {
 
       const data = await apiRequest(endpoint, { method: 'POST', body: payload });
       onAuthenticated(data);
-      navigate('/dashboard');
+      const role = data.user?.platform_role;
+      if (role === 'admin' || role === 'ops') {
+        navigate('/admin');
+      } else if (role === 'platform_developer') {
+        navigate('/dev');
+      } else {
+        const list = data.merchants || (data.active_merchant ? [data.active_merchant] : []);
+        const active = list.find((m) => m.id === data.active_merchant_id) || list[0];
+        if (active?.member_role === 'developer') {
+          navigate('/developer');
+        } else {
+          navigate('/dashboard');
+        }
+      }
     } catch (err) {
       setError(err.message);
     } finally {

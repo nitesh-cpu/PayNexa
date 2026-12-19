@@ -202,7 +202,7 @@ router.post(
 router.get(
   '/refunds',
   requireSessionOrApiKey,
-  requireMerchantScope(),
+  requireMerchantScope(['owner', 'finance_ops', 'support']),
   async (req, res, next) => {
     try {
       const { rows } = await pool.query(
@@ -225,7 +225,7 @@ router.get(
 router.get(
   '/refunds/:id',
   requireSessionOrApiKey,
-  requireMerchantScope(),
+  requireMerchantScope(['owner', 'finance_ops', 'support']),
   async (req, res, next) => {
     try {
       const { rows } = await pool.query(

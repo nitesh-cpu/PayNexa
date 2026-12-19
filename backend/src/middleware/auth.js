@@ -135,7 +135,7 @@ export async function requireSessionOrApiKey(req, _res, next) {
 /**
  * Ensures request is scoped to an authorized merchant and checks role permissions.
  */
-export function requireMerchantScope(allowedRoles = ['owner', 'developer', 'finance_ops']) {
+export function requireMerchantScope(allowedRoles = ['owner', 'developer', 'finance_ops', 'support']) {
   return async (req, _res, next) => {
     try {
       if (req.authType === 'api_key') {

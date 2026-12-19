@@ -22,7 +22,41 @@ export async function deliverWebhookJob(deliveryId) {
   );
   if (rows.length === 0) return;
   const delivery = rows[0];
-  if (delivery.status === 'delivered' || !delivery.enabled) return;
+  if (delivery.status === 'delivered' || delivery.status === 'dead_letter') return;
+  if (Number(delivery.attempt_count) >= env.webhookMaxAttempts) {
+    await pool.query(
+      `UPDATE webhook_deliveries
+       SET status = 'dead_letter',
+           last_error = COALESCE(last_error, 'Maximum delivery attempts exhausted'),
+           updated_at = NOW()
+       WHERE id = $1`,
+      [deliveryId]
+    );
+    logger.warn('worker.webhook', 'Webhook moved to dead_letter after max attempts', { delivery_id: deliveryId });
+    return;
+  }
+  if (!delivery.enabled) {
+  await pool.query(
+    `UPDATE webhook_deliveries
+     SET status = 'dead_letter',
+         next_attempt_at = NULL,
+         last_error = CASE
+           WHEN last_error IS NULL THEN 'Endpoint disabled; delivery cancelled'
+           ELSE last_error || '; endpoint disabled; retry cancelled'
+         END,
+         updated_at = NOW()
+     WHERE id = $1
+       AND status IN ('pending', 'retrying')`,
+    [deliveryId]
+  );
+
+  logger.warn(
+    'worker.webhook',
+    'Webhook delivery cancelled because endpoint is disabled',
+    { delivery_id: deliveryId }
+  );
+  return;
+}
 
   const rawBody = JSON.stringify(delivery.payload);
   const timestamp = Math.floor(Date.now() / 1000).toString();

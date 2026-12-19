@@ -107,7 +107,7 @@ router.patch('/current', requireSession, requireMerchantScope(['owner']), async 
 });
 
 // Team Members & Invitations
-router.get('/team', requireSession, requireMerchantScope(['owner', 'developer', 'finance_ops']), async (req, res, next) => {
+router.get('/team', requireSession, requireMerchantScope(['owner', 'developer', 'finance_ops', 'support']), async (req, res, next) => {
   try {
     const { rows } = await pool.query(
       `SELECT mm.id, mm.role, mm.status, mm.created_at, u.id AS user_id, u.email, u.name
@@ -128,7 +128,7 @@ router.post('/team/invite', requireSession, requireMerchantScope(['owner']), asy
     const body = z.object({
       email: z.string().trim().email().toLowerCase(),
       name: z.string().trim().min(2).max(100).optional(),
-      role: z.enum(['developer', 'finance_ops', 'owner']),
+      role: z.enum(['developer', 'finance_ops', 'support', 'owner']),
     }).parse(req.body);
 
     const member = await withTransaction(async (client) => {
