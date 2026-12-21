@@ -237,9 +237,11 @@ test('deliverWebhookJob skips disabled endpoints without HTTP delivery or deleti
 
   await deliverWebhookJob(DELIVERY_ID);
 
-  assert.equal(fetchMock.mock.callCount(), 0);
-  assert.equal(queries.length, 1);
-  assert.equal(queries.some((q) => q.sql.includes('DELETE') || q.sql.includes('UPDATE')), false);
+   assert.equal(fetchMock.mock.callCount(), 0);
+  assert.equal(queries.length, 2);
+  assert.match(queries[1].sql, /UPDATE webhook_deliveries/);
+  assert.match(queries[1].sql, /dead_letter/);
+  assert.equal(queries.some((q) => q.sql.includes('DELETE')), false);
 });
 
 test('POST /api/v1/webhooks/deliveries/:id/replay rejects disabled endpoints and GET deliveries preserves history', async (t) => {
