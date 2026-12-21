@@ -1,3 +1,4 @@
+
 import crypto from 'node:crypto';
 import { withTransaction } from '../../db/pool.js';
 import { postSettlementJournal } from '../ledger/ledger.service.js';
@@ -23,13 +24,29 @@ export function computeSettlementTotals({ payments = [], refunds = [], feeBps = 
   };
 }
 
-export async function runSettlementForMerchant({ merchantId, periodStart, periodEnd, scenario = 'paid_simulated' }) {
-  return withTransaction(async (client) => {
+export async function runSettlementForMerchant(
+  {
+    merchantId,
+    periodStart,
+    periodEnd,
+    scenario = 'paid_simulated',
+  },
+  dependencies = {}
+) {
+  const transaction = dependencies.withTransaction ?? withTransaction;
+  const settlementJournal =
+    dependencies.postSettlementJournal ?? postSettlementJournal;
+  const outboxEvent =
+    dependencies.insertOutboxEvent ?? insertOutboxEvent;
+
+  return transaction(async (client) => {
     const { rows: mRows } = await client.query(
       'SELECT id, settlement_cycle, fee_bps, default_currency FROM merchants WHERE id = $1 FOR UPDATE',
       [merchantId]
     );
+
     if (mRows.length === 0) return null;
+
     const merchant = mRows[0];
 
     // Eligible successful payments not yet in an active settlement batch
@@ -64,7 +81,10 @@ export async function runSettlementForMerchant({ merchantId, periodStart, period
     );
 
     if (eligiblePayments.length === 0 && eligibleRefunds.length === 0) {
-      return { created: false, reason: 'No eligible unsettled transactions or refunds in period.' };
+      return {
+        created: false,
+        reason: 'No eligible unsettled transactions or refunds in period.',
+      };
     }
 
     const totals = computeSettlementTotals({
@@ -76,13 +96,14 @@ export async function runSettlementForMerchant({ merchantId, periodStart, period
     const finalStatus =
       scenario === 'failed'
         ? 'failed'
-        : scenario === 'delayed'
+        : scenario === 'delayed' || totals.netMinor <= 0
           ? 'under_review'
           : 'paid_simulated';
 
-    const payoutRef = finalStatus === 'paid_simulated'
-      ? `sim_set_${crypto.randomBytes(6).toString('hex')}`
-      : null;
+    const payoutRef =
+      finalStatus === 'paid_simulated'
+        ? `sim_set_${crypto.randomBytes(6).toString('hex')}`
+        : null;
 
     const { rows: batchRows } = await client.query(
       `INSERT INTO settlement_batches (
@@ -107,6 +128,7 @@ export async function runSettlementForMerchant({ merchantId, periodStart, period
         payoutRef,
       ]
     );
+
     const batch = batchRows[0];
 
     const isActive = finalStatus !== 'failed' && finalStatus !== 'cancelled';
@@ -127,8 +149,8 @@ export async function runSettlementForMerchant({ merchantId, periodStart, period
       );
     }
 
-    if (finalStatus === 'paid_simulated' && totals.netMinor > 0) {
-      await postSettlementJournal(client, {
+    if (finalStatus === 'paid_simulated') {
+      await settlementJournal(client, {
         merchantId,
         settlementBatchId: batch.id,
         netMinor: totals.netMinor,
@@ -136,7 +158,7 @@ export async function runSettlementForMerchant({ merchantId, periodStart, period
       });
     }
 
-    await insertOutboxEvent(client, {
+    await outboxEvent(client, {
       merchantId,
       aggregateType: 'settlement_batch',
       aggregateId: batch.id,
