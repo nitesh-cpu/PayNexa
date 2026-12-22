@@ -8,7 +8,13 @@ import {
 } from '../src/modules/settlements/settlements.service.js';
 
 import { computeRemainingRefundable } from '../src/modules/refunds/refunds.routes.js';
-import { classifyReconciliationDiscrepancy } from '../src/modules/reconciliation/reconciliation.service.js';
+
+import {
+  classifyReconciliationDiscrepancy,
+  classifyJournalDiscrepancy,
+  classifyRefundDiscrepancy,
+} from '../src/modules/reconciliation/reconciliation.service.js';
+
 import { evaluateDeterministicRiskRules } from '../src/modules/risk/risk.service.js';
 import { signWebhookPayload } from '../src/utils/crypto.js';
 
@@ -49,19 +55,19 @@ function createSettlementMock({ paymentAmount, refundAmount }) {
       }
 
       if (sql.includes('INSERT INTO settlement_batches')) {
-        const batch = {
-          id: 'batch-1',
-          status: params[4],
-          gross_minor: params[5],
-          refunds_minor: params[6],
-          fees_minor: params[7],
-          adjustments_minor: params[8],
-          net_minor: params[9],
-          currency: params[10],
-          provider_payout_ref: params[11],
+        return {
+          rows: [{
+            id: 'batch-1',
+            status: params[4],
+            gross_minor: params[5],
+            refunds_minor: params[6],
+            fees_minor: params[7],
+            adjustments_minor: params[8],
+            net_minor: params[9],
+            currency: params[10],
+            provider_payout_ref: params[11],
+          }],
         };
-
-        return { rows: [batch] };
       }
 
       if (sql.includes('INSERT INTO settlement_items')) {
@@ -175,7 +181,6 @@ test('zero net settlement becomes under_review without journal posting', async (
   assert.equal(result.batch.provider_payout_ref, null);
 
   assert.equal(calls.journal.length, 0);
-
   assert.equal(calls.outbox.length, 1);
   assert.equal(calls.outbox[0].eventType, 'settlement.under_review');
 });
@@ -192,39 +197,273 @@ test('negative net settlement becomes under_review without journal posting', asy
   assert.equal(result.batch.provider_payout_ref, null);
 
   assert.equal(calls.journal.length, 0);
-
   assert.equal(calls.outbox.length, 1);
   assert.equal(calls.outbox[0].eventType, 'settlement.under_review');
 });
 
-// 3. Refund tests
+// 3. Refund calculation tests
 
 test('computeRemainingRefundable prevents over-refunding with in-flight refunds', () => {
   const remaining = computeRemainingRefundable(10000, 4000, 3000);
   assert.equal(remaining, 3000);
 });
 
-// 4. Reconciliation tests
+// 4. Payment reconciliation tests
 
-test('classifyReconciliationDiscrepancy detects missing ledger and amount mismatches', () => {
-  const missingLedger = classifyReconciliationDiscrepancy({
-    providerRecord: { amount_minor: 5000, status: 'succeeded' },
-    paynexaTxn: { amount_minor: 5000, status: 'succeeded' },
+const validPaymentProvider = {
+  amount_minor: 5000,
+  currency: 'INR',
+  status: 'succeeded',
+};
+
+const validPaymentTxn = {
+  amount_minor: 5000,
+  currency: 'INR',
+  status: 'succeeded',
+};
+
+const validJournal = {
+  id: 'journal-1',
+  entry_count: 2,
+  debit_total: '5000',
+  credit_total: '5000',
+  currency_count: 1,
+  ledger_currency: 'INR',
+};
+
+test('payment reconciliation detects missing ledger', () => {
+  const result = classifyReconciliationDiscrepancy({
+    providerRecord: validPaymentProvider,
+    paynexaTxn: validPaymentTxn,
     journal: null,
   });
 
-  assert.equal(missingLedger.exception_type, 'missing_ledger_entry');
-
-  const amountMismatch = classifyReconciliationDiscrepancy({
-    providerRecord: { amount_minor: 5000, status: 'succeeded' },
-    paynexaTxn: { amount_minor: 4500, status: 'succeeded' },
-    journal: { id: 'j1' },
-  });
-
-  assert.equal(amountMismatch.exception_type, 'amount_mismatch');
+  assert.equal(result.exception_type, 'missing_ledger_entry');
 });
 
-// 5. Risk tests
+test('payment reconciliation detects amount mismatch', () => {
+  const result = classifyReconciliationDiscrepancy({
+    providerRecord: { ...validPaymentProvider, amount_minor: 4500 },
+    paynexaTxn: validPaymentTxn,
+    journal: validJournal,
+  });
+
+  assert.equal(result.exception_type, 'amount_mismatch');
+});
+
+test('payment reconciliation detects currency mismatch', () => {
+  const result = classifyReconciliationDiscrepancy({
+    providerRecord: { ...validPaymentProvider, currency: 'USD' },
+    paynexaTxn: validPaymentTxn,
+    journal: validJournal,
+  });
+
+  assert.equal(result.exception_type, 'amount_mismatch');
+  assert.match(result.detail, /Currency mismatch/);
+});
+
+test('payment reconciliation detects pending provider status', () => {
+  const result = classifyReconciliationDiscrepancy({
+    providerRecord: { ...validPaymentProvider, status: 'pending' },
+    paynexaTxn: validPaymentTxn,
+    journal: validJournal,
+  });
+
+  assert.equal(result.exception_type, 'status_mismatch');
+});
+
+test('payment reconciliation detects failed provider status', () => {
+  const result = classifyReconciliationDiscrepancy({
+    providerRecord: { ...validPaymentProvider, status: 'failed' },
+    paynexaTxn: validPaymentTxn,
+    journal: validJournal,
+  });
+
+  assert.equal(result.exception_type, 'status_mismatch');
+});
+
+test('payment reconciliation safely handles both records being absent', () => {
+  const result = classifyReconciliationDiscrepancy({
+    providerRecord: null,
+    paynexaTxn: null,
+    journal: null,
+  });
+
+  assert.equal(result, null);
+});
+
+// 5. Ledger reconciliation tests
+
+test('ledger reconciliation detects unbalanced debit and credit', () => {
+  const result = classifyJournalDiscrepancy({
+    journal: {
+      ...validJournal,
+      debit_total: '5000',
+      credit_total: '4500',
+    },
+    expectedAmount: 5000,
+    expectedCurrency: 'INR',
+  });
+
+  assert.equal(result.exception_type, 'amount_mismatch');
+  assert.match(result.detail, /unbalanced/i);
+});
+
+test('ledger reconciliation detects incorrect ledger amount', () => {
+  const result = classifyJournalDiscrepancy({
+    journal: {
+      ...validJournal,
+      debit_total: '4500',
+      credit_total: '4500',
+    },
+    expectedAmount: 5000,
+    expectedCurrency: 'INR',
+  });
+
+  assert.equal(result.exception_type, 'amount_mismatch');
+  assert.match(result.detail, /amount mismatch/i);
+});
+
+test('ledger reconciliation detects currency mismatch', () => {
+  const result = classifyJournalDiscrepancy({
+    journal: {
+      ...validJournal,
+      ledger_currency: 'USD',
+    },
+    expectedAmount: 5000,
+    expectedCurrency: 'INR',
+  });
+
+  assert.equal(result.exception_type, 'amount_mismatch');
+  assert.match(result.detail, /currency mismatch/i);
+});
+
+test('ledger reconciliation detects journal without entries', () => {
+  const result = classifyJournalDiscrepancy({
+    journal: {
+      ...validJournal,
+      entry_count: 0,
+    },
+    expectedAmount: 5000,
+    expectedCurrency: 'INR',
+  });
+
+  assert.equal(result.exception_type, 'missing_ledger_entry');
+});
+
+// 6. Refund reconciliation tests
+
+const validRefund = {
+  id: 'refund-1',
+  status: 'succeeded',
+  amount_minor: 2000,
+  currency: 'INR',
+};
+
+const validRefundProvider = {
+  amount_minor: 2000,
+  currency: 'INR',
+  status: 'succeeded',
+};
+
+const validRefundJournal = {
+  ...validJournal,
+  debit_total: '2000',
+  credit_total: '2000',
+};
+
+test('successful refund without provider record creates exception', () => {
+  const result = classifyRefundDiscrepancy({
+    refund: validRefund,
+    providerRecord: null,
+    journal: validRefundJournal,
+  });
+
+  assert.equal(result.exception_type, 'missing_provider_record');
+});
+
+test('successful refund without ledger journal creates exception', () => {
+  const result = classifyRefundDiscrepancy({
+    refund: validRefund,
+    providerRecord: validRefundProvider,
+    journal: null,
+  });
+
+  assert.equal(result.exception_type, 'missing_ledger_entry');
+});
+
+test('processing refund with pending provider record does not require journal', () => {
+  const result = classifyRefundDiscrepancy({
+    refund: { ...validRefund, status: 'processing' },
+    providerRecord: { ...validRefundProvider, status: 'pending' },
+    journal: null,
+  });
+
+  assert.equal(result, null);
+});
+
+test('requested refund is excluded from reconciliation', () => {
+  const result = classifyRefundDiscrepancy({
+    refund: { ...validRefund, status: 'requested' },
+    providerRecord: null,
+    journal: null,
+  });
+
+  assert.equal(result, null);
+});
+test('requested refund with posted journal creates status exception', () => {
+  const result = classifyRefundDiscrepancy({
+    refund: { ...validRefund, status: 'requested' },
+    providerRecord: null,
+    journal: validRefundJournal,
+  });
+
+  assert.equal(result.exception_type, 'status_mismatch');
+});
+
+test('failed refund with no provider record or journal is valid', () => {
+  const result = classifyRefundDiscrepancy({
+    refund: { ...validRefund, status: 'failed' },
+    providerRecord: null,
+    journal: null,
+  });
+
+  assert.equal(result, null);
+});
+
+test('failed refund with pending provider record creates status exception', () => {
+  const result = classifyRefundDiscrepancy({
+    refund: { ...validRefund, status: 'failed' },
+    providerRecord: { ...validRefundProvider, status: 'pending' },
+    journal: null,
+  });
+
+  assert.equal(result.exception_type, 'status_mismatch');
+});
+
+test('cancelled refund with pending provider record creates status exception', () => {
+  const result = classifyRefundDiscrepancy({
+    refund: { ...validRefund, status: 'cancelled' },
+    providerRecord: { ...validRefundProvider, status: 'pending' },
+    journal: null,
+  });
+
+  assert.equal(result.exception_type, 'status_mismatch');
+});
+
+// 7. Risk tests
+
+test('refund reconciliation detects provider amount mismatch', () => {
+  const result = classifyRefundDiscrepancy({
+    refund: validRefund,
+    providerRecord: { ...validRefundProvider, amount_minor: 1500 },
+    journal: validRefundJournal,
+  });
+
+  assert.equal(result.exception_type, 'amount_mismatch');
+});
+
+// 7. Risk tests
 
 test('evaluateDeterministicRiskRules flags high amount and velocity', () => {
   const alerts = evaluateDeterministicRiskRules({
@@ -236,7 +475,7 @@ test('evaluateDeterministicRiskRules flags high amount and velocity', () => {
   assert.equal(alerts.length, 3);
 });
 
-// 6. Webhook tests
+// 8. Webhook tests
 
 test('signWebhookPayload produces deterministic HMAC-SHA256 signature', () => {
   const sig1 = signWebhookPayload(
