@@ -639,11 +639,10 @@ All `/api/v1` endpoints return JSON with ISO 8601 UTC timestamps, integer minor 
 
 - **Outbox Publisher (`outboxPublisher.js`):** Polls `outbox_events WHERE status = 'pending' FOR UPDATE SKIP LOCKED` every 2s, creates `webhook_events` + `webhook_deliveries`, marks `outbox_events` `'published'`, and enqueues BullMQ jobs (`paynexa-webhooks`, `paynexa-risk`).
 - **Webhook Worker (`webhookWorker.js`):** BullMQ worker (concurrency 5) decrypts `secret_encrypted` (`decryptSecret`), signs `${timestamp}.${rawBody}` with HMAC-SHA256, POSTs with 5s `AbortController` timeout, retries with `min(60000, 1000 * 2^attempt) + jitter`, and moves exhausted deliveries (`>= 5`) to `dead_letter`.
-- **Recovery Worker (`recoveryWorker.js`):** Polls every 5s, queries provider status first, retries with `min(60000, 2000 * 2^nextCount) + jitter` up to `recoveryMaxAttempts` (4).
+- **Recovery Worker (`recoveryWorker.js`):** Claims one pending/unknown attempt per cycle with `FOR UPDATE SKIP LOCKED`, reserves its retry budget at claim time, and uses a unique claim token with conditional lease renewal. Provider inquiries run outside transactions; only definitive success/failure are terminal. Exhausted inconclusive attempts remain `unknown`, stop polling, and receive one `payment_recovery_reviews` record.
 - **Failure / Race Risks Identified:**
   1. `outboxPublisher.js` marks rows `'published'` inside `withTransaction` *before* `webhookQueue.add()`. If Redis is unavailable or the process crashes right after commit, those events will not be re-polled.
-  2. `recoveryWorker.js` does not use `FOR UPDATE SKIP LOCKED` when selecting attempts, so multiple worker replicas could issue redundant `getPaymentStatus()` calls concurrently (though `recordProviderPaymentOutcome` itself is safe via `FOR UPDATE`).
-  3. `reconQueue` worker is defined in `workers/index.js`, **but no automated cron/repeat scheduler is registered** for reconciliation or settlements.
+  2. `reconQueue` worker is defined in `workers/index.js`, **but no automated cron/repeat scheduler is registered** for reconciliation or settlements.
 
 ---
 
@@ -679,17 +678,13 @@ All `/api/v1` endpoints return JSON with ISO 8601 UTC timestamps, integer minor 
 
 ## 8. Testing Review
 
-### 8.1 Existing Tests (`backend/tests/`, executed with `node --test tests/*.test.js`)
-All **13 tests** in 4 files are **Unit Tests** (pure logic, no database or Redis connection):
-1. `tests/ledger.test.js` (3 tests — **PASSED**): `validateBalancedJournalLines` accepts balanced INR journal, rejects unbalanced journal (`LEDGER_IMBALANCE`), rejects currency mismatch (`LEDGER_CURRENCY_MISMATCH`).
-2. `tests/paymentEngine.test.js` (2 tests — **PASSED**): `assertValidOrderTransition` and `assertValidAttemptTransition` allow valid paths and reject `paid -> failed` / `succeeded -> failed`.
-3. `tests/idempotency.test.js` (3 tests — **PASSED**): `evaluateIdempotencyRecord` returns `proceed`, `replay`, and `reject_mismatch`.
-4. `tests/settlementsAndRecon.test.js` (5 tests — **PASSED**): `computeSettlementTotals`, `computeRemainingRefundable`, `classifyReconciliationDiscrepancy`, `evaluateDeterministicRiskRules`, `signWebhookPayload`.
+### 8.1 Existing Tests (`backend/tests/`)
+- Unit tests run with `npm test` from `backend/`; they include payment-state and recovery-worker tests.
+- PostgreSQL integration tests run with `npm run test:integration` from `backend/`; they cover checkout races, recovery claim fencing, retry exhaustion, manual review, lease renewal, and atomic payment writes.
+- At the recovery-hardening review, the unit suite passed **56 tests** and the PostgreSQL integration suite passed **16 tests**.
 
-### 8.2 Unimplemented / Unverified Test Levels
-- **Integration Tests (PostgreSQL / Redis / BullMQ):** **NOT IMPLEMENTED / NOT VERIFIED** (PostgreSQL and Redis are not installed on this machine).
-- **API Tests (Supertest):** **NOT IMPLEMENTED**.
-- **End-to-End, Concurrency, Fault-Injection, Security, and Load Tests:** **NOT IMPLEMENTED**.
+### 8.2 Remaining Test Levels
+- **Frontend UI end-to-end and load tests:** **NOT IMPLEMENTED**.
 - **Frontend Build (`cd frontend; npm run build`):** **PASSED** (`vite build` produced `dist/assets/index-Ciao2Mfz.js` with 0 errors).
 
 ---
@@ -703,7 +698,7 @@ All **13 tests** in 4 files are **Unit Tests** (pure logic, no database or Redis
 | **Refund & Duplicate Reconciliation** | FR-REC-01, FR-REC-03 | **PARTIAL** — `reconciliation.service.js` only reconciles `payment` records, not `refund` records or `duplicate_record`. |
 | **Negative Net Settlement Handling** | SRS 5.9, 6.5 | **BUG/GAP** — `settlements.service.js` skips ledger posting if `netMinor <= 0` but still marks batch `paid_simulated`. |
 | **Outbox Crash Safety** | SRS 9.3, FR-PAY-09 | **RACE/GAP** — `outboxPublisher.js` marks `published` before `webhookQueue.add()` completes. |
-| **Recovery Worker Locking** | SRS 9.3, NFR-REL-02 | **GAP** — `recoveryWorker.js` lacks `FOR UPDATE SKIP LOCKED` on initial attempt query. |
+| **Recovery Claim Fencing & Review** | SRS 9.3, NFR-REL-02 | **IMPLEMENTED** — Per-claim token fencing, conditional lease renewal, bounded reserved retry budget, and unique manual-review records for inconclusive exhaustion. |
 | **API Key Scoped Permissions** | FR-KEY-01..05, FR-REF-01 | **GAP** — API keys bypass `requireMerchantScope` role restrictions. |
 | **Integration / Concurrency / Fault Tests** | SRS 15.1, 15.2 | **NOT IMPLEMENTED** — Only 13 pure unit tests exist. |
 
@@ -1714,79 +1709,7 @@ export function requirePlatformRole(allowedRoles = ['admin', 'ops']) {
 ```
 
 ### 10.7 `backend/src/workers/recoveryWorker.js`
-```javascript
-import { pool } from '../db/pool.js';
-import { env } from '../config/env.js';
-import { logger } from '../utils/logger.js';
-import { getProviderAdapter } from '../modules/provider/providerAdapter.js';
-import { recordProviderPaymentOutcome } from '../modules/payments/paymentEngine.js';
-
-export async function runPaymentRecoveryCycle() {
-  const { rows: attempts } = await pool.query(
-    `SELECT pa.*, o.amount_minor, o.currency
-     FROM payment_attempts pa
-     JOIN orders o ON o.id = pa.order_id
-     WHERE pa.status IN ('pending', 'unknown')
-       AND pa.next_recovery_at <= NOW()
-     ORDER BY pa.next_recovery_at ASC
-     LIMIT 20`
-  );
-
-  if (attempts.length === 0) return 0;
-
-  let processed = 0;
-  for (const att of attempts) {
-    const adapter = getProviderAdapter(att.provider || 'simulator');
-    const inquiry = await adapter.getPaymentStatus({ providerReference: att.provider_reference });
-
-    if (inquiry.outcome === 'succeeded') {
-      await recordProviderPaymentOutcome({
-        attemptId: att.id,
-        orderId: att.order_id,
-        merchantId: att.merchant_id,
-        amountMinor: Number(att.amount_minor),
-        currency: att.currency,
-        outcome: 'succeeded',
-        providerReference: att.provider_reference,
-        metadata: { recovered_by: 'smart_payment_recovery', inquiry_attempt: att.recovery_attempts + 1 },
-      });
-      logger.info('worker.recovery', 'Recovered pending/unknown payment via status inquiry', {
-        attempt_id: att.id,
-        order_id: att.order_id,
-      });
-      processed += 1;
-      continue;
-    }
-
-    const nextCount = Number(att.recovery_attempts) + 1;
-    if (nextCount >= env.recoveryMaxAttempts || inquiry.outcome === 'failed') {
-      await recordProviderPaymentOutcome({
-        attemptId: att.id,
-        orderId: att.order_id,
-        merchantId: att.merchant_id,
-        amountMinor: Number(att.amount_minor),
-        currency: att.currency,
-        outcome: 'failed',
-        providerReference: att.provider_reference,
-        failureCode: inquiry.failureCode || 'RECOVERY_EXHAUSTED',
-        failureReason: inquiry.failureReason || 'Max recovery status inquiries exhausted.',
-        metadata: { recovered_by: 'smart_payment_recovery', inquiry_attempts: nextCount },
-      });
-      processed += 1;
-    } else {
-      const delayMs = Math.min(60000, 2000 * Math.pow(2, nextCount)) + Math.floor(Math.random() * 500);
-      await pool.query(
-        `UPDATE payment_attempts
-         SET recovery_attempts = $1, next_recovery_at = $2, updated_at = NOW()
-         WHERE id = $3`,
-        [nextCount, new Date(Date.now() + delayMs), att.id]
-      );
-    }
-  }
-
-  return processed;
-}
-```
+The worker claims one due `pending`/`unknown` attempt per cycle and increments `recovery_attempts` atomically with a fresh `recovery_claim_token`. It releases the claim transaction before provider I/O and conditionally renews the lease while inquiry is in flight. Outcome persistence validates the token and unexpired lease after locking the attempt; success/failure plus transaction, ledger, and outbox writes remain atomic. Transient errors and nonterminal results use bounded exponential backoff with jitter. Once the reserved inquiry budget is exhausted without a conclusive result, the attempt stays `unknown`, polling stops, and a unique `payment_recovery_reviews` row is created. `submitted` attempts are not automatically resubmitted.
 
 ### 10.8 `backend/src/workers/outboxPublisher.js`
 ```javascript
